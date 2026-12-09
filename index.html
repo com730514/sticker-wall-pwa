@@ -204,6 +204,15 @@
     display:flex; align-items:center; justify-content:space-between;
     padding:10px 0; border-bottom:1px solid #F0EAD8; font-size:13px;
   }
+  .history-row{ flex-wrap:wrap; gap:6px 12px; }
+  .history-meta{ flex:0 0 100%; font-size:14px; color:var(--navy); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .history-edit{ min-height:44px; border:0; border-radius:12px; padding:0 12px; background:#f8eedb; color:var(--navy); font:inherit; font-weight:700; cursor:pointer; }
+  .history-local, .reward-help{ color:#625e55; font-size:13px; line-height:1.5; margin:0 0 6px; }
+  #rewardDialog{ width:min(390px, calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; box-sizing:border-box; }
+  #rewardForm label{ display:grid; gap:5px; margin:12px 0; text-align:left; color:var(--navy); font-weight:700; }
+  #rewardForm input, #rewardForm textarea{ width:100%; box-sizing:border-box; padding:10px; font:inherit; font-size:16px; border:1px solid #ab9d86; border-radius:10px; }
+  .reward-actions{ display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
+  #rewardError{ color:#9b301d; font-size:14px; text-align:left; }
   .history-row:last-child{ border-bottom:none; }
   .history-date{ color:var(--navy); font-weight:700; }
   .history-count{ color:var(--muted); }
@@ -478,6 +487,7 @@
       <span id="historyChevron">▾</span>
     </button>
     <div class="card-body" id="historyBody" style="display:none;">
+      <p class="history-local">品項、金額和備註只存這台裝置，不會同步到其他手機。</p>
       <div id="historyList"></div>
     </div>
   </div>
@@ -490,6 +500,18 @@
   <dl><dt>蓋章原因</dt><dd id="stampReason"></dd><dt>日期</dt><dd id="stampDate"></dd><dt>蓋章者</dt><dd id="stampWho"></dd></dl>
   <form method="dialog"><button autofocus>關閉</button></form>
   <button type="button" class="stamp-delete" id="deleteStampBtn">刪除這枚章</button>
+</dialog>
+<dialog class="stamp-details" id="rewardDialog" aria-labelledby="rewardTitle">
+  <h2 id="rewardTitle">🎁 兌換明細</h2>
+  <p id="rewardSummary"></p>
+  <p class="reward-help">以下都可留白。金額填實際花費，免費可填 0。明細只存這台裝置。</p>
+  <form id="rewardForm">
+    <label>換了什麼？<input id="rewardItem" type="text" maxlength="80" placeholder="例如：小汽車" autofocus></label>
+    <label>實付金額（NT$）<input id="rewardAmount" type="number" inputmode="decimal" min="0" max="9999999.99" step="0.01" placeholder="未記錄"></label>
+    <label>備註<textarea id="rewardNote" rows="2" maxlength="240" placeholder="例如：兩台一組"></textarea></label>
+    <p id="rewardError" role="alert" hidden></p>
+    <div class="reward-actions"><button type="button" id="rewardCancel">取消</button><button type="submit" id="rewardSave">儲存明細</button></div>
+  </form>
 </dialog>
 <div class="toast" id="toast"></div>
 
@@ -847,17 +869,81 @@
     if(e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) e.target.close();
   });
 
+  const rewardStorageKey = 'sticker-wall-reward-details-v1';
+  const currency = new Intl.NumberFormat('zh-TW', {maximumFractionDigits:2});
+  let rewardRecord = null;
+  let rewardRequest = false;
+  function rewardKey(r){ return JSON.stringify([r.redeemed_at, r.stickers_used]); }
+  function readRewardDetails(){
+    const data = JSON.parse(localStorage.getItem(rewardStorageKey) || '{}');
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  }
+  function rewardDetailsFor(r){
+    try{ return readRewardDetails()[rewardKey(r)] || {}; }catch{ return {}; }
+  }
+  function saveRewardDetails(r, details){
+    const all = readRewardDetails();
+    const key = rewardKey(r);
+    if(details.item || details.amount !== null || details.note) all[key] = details;
+    else delete all[key];
+    localStorage.setItem(rewardStorageKey, JSON.stringify(all));
+  }
+  function rewardError(message){
+    $('rewardError').textContent = message;
+    $('rewardError').hidden = !message;
+  }
+  function openRewardEditor(record){
+    rewardRecord = record;
+    const data = record ? rewardDetailsFor(record) : {};
+    $('rewardTitle').textContent = record ? '🎁 編輯兌換明細' : '🎁 兌換獎勵';
+    $('rewardSummary').textContent = record
+      ? (taipeiDateKey(record.redeemed_at ?? null) || '未記錄日期') + '｜兌換 ' + record.stickers_used + ' 張'
+      : '這次將使用 ' + state.threshold + ' 張貼紙';
+    $('rewardItem').value = data.item || '';
+    $('rewardAmount').value = data.amount ?? '';
+    $('rewardNote').value = data.note || '';
+    $('rewardSave').textContent = record ? '儲存明細' : '確認兌換';
+    rewardError('');
+    $('rewardDialog').showModal();
+  }
   function renderHistory(){
     const list = $('historyList');
+    list.replaceChildren();
     if(!state.redemptions.length){
       list.innerHTML = '<div class="history-empty">還沒有兌換紀錄</div>';
       return;
     }
-    list.innerHTML = state.redemptions.map(r=>{
-      const d = taipeiDateKey(r.redeemed_at);
-      return `<div class="history-row"><span class="history-date">${d}</span><span class="history-count">兌換 ${r.stickers_used} 張</span></div>`;
-    }).join('');
+    for(const r of state.redemptions){
+      const details = rewardDetailsFor(r);
+      const row = document.createElement('div');
+      row.className = 'history-row';
+      function add(tag, className, value){
+        const el = document.createElement(tag);
+        el.className = className;
+        el.textContent = value;
+        row.append(el);
+        return el;
+      }
+      add('span','history-date',taipeiDateKey(r.redeemed_at ?? null) || '未記錄日期');
+      add('span','history-count','兌換 ' + r.stickers_used + ' 張');
+      if(details.item || details.amount != null || details.note){
+        const lines = [];
+        if(details.item) lines.push('品項：' + details.item);
+        if(details.amount != null) lines.push('實付：NT$ ' + currency.format(details.amount));
+        if(details.note) lines.push('備註：' + details.note);
+        add('div','history-meta',lines.join('\n'));
+      }
+      const btn = add('button','history-edit',details.item || details.amount != null || details.note ? '編輯明細' : '補填明細');
+      btn.type = 'button';
+      btn.addEventListener('click',() => openRewardEditor(r));
+      list.append(row);
+    }
   }
+  window.addEventListener('storage', e => {
+    if(e.key === rewardStorageKey) renderHistory();
+  });
+  $('rewardCancel').addEventListener('click',()=>$('rewardDialog').close());
+  $('rewardDialog').addEventListener('cancel', e=>{ if(rewardRequest) e.preventDefault(); });
 
   $('historyToggle').addEventListener('click', ()=>{
     const body = $('historyBody');
@@ -1073,19 +1159,70 @@
     }
   });
 
-  $('redeemBtn').addEventListener('click', async ()=>{
-    const count = currentStickerCount();
-    if(count < state.threshold) return;
+  $('redeemBtn').addEventListener('click', ()=>{
+    if(!rewardRequest && dbOK && currentStickerCount() >= state.threshold) openRewardEditor(null);
+  });
+  $('rewardForm').addEventListener('submit', async e=>{
+    e.preventDefault();
+    if(rewardRequest) return;
+    const amountInput = $('rewardAmount');
+    const details = {
+      item:$('rewardItem').value.trim(), note:$('rewardNote').value.trim(),
+      amount:amountInput.value === '' ? null : amountInput.valueAsNumber
+    };
+    rewardError('');
+    if(rewardRecord){
+      try{
+        saveRewardDetails(rewardRecord, details);
+        $('rewardDialog').close();
+        renderHistory();
+      }catch{ rewardError('這台裝置無法儲存明細。內容還在，請先複製再關閉。'); }
+      return;
+    }
+    const count = state.threshold;
+    if(!dbOK || currentStickerCount() < count || $('rewardSummary').textContent !== '這次將使用 ' + count + ' 張貼紙'){
+      rewardError('貼紙張數或連線有變動，請關閉後重新確認。');
+      return;
+    }
+    if(details.item || details.amount !== null || details.note){
+      try{
+        localStorage.setItem(rewardStorageKey, JSON.stringify(readRewardDetails()));
+      }catch{
+        rewardError('這台裝置無法儲存明細，這次還沒有扣貼紙。');
+        return;
+      }
+    }
+    rewardRequest = true;
+    const controls = Array.from($('rewardForm').elements);
+    controls.forEach(el=>el.disabled = true);
+    $('rewardSave').textContent = '兌換中…';
     try{
       const { data, error } = await sb.from('redemptions').insert({
-        family_code: FAMILY_CODE, stickers_used: state.threshold
+        family_code:FAMILY_CODE, stickers_used:count
       }).select().single();
       if(error) throw error;
-      state.redeemedTotal += state.threshold;
-      state.redemptions.unshift(data);
+      if(!state.redemptions.some(r=>rewardKey(r) === rewardKey(data))){
+        state.redeemedTotal += count;
+        state.redemptions.unshift(data);
+      }
+      rewardRecord = data;
+      if(details.item || details.amount !== null || details.note) saveRewardDetails(data, details);
+      $('rewardDialog').close();
       render();
       toast('兌換成功！記得給孩子獎勵 🎁');
-    }catch(e){ dbError(e); }
+    }catch(error){
+      if(rewardRecord){
+        render();
+        rewardError('貼紙已兌換，但明細尚未儲存。可重試儲存，不會再扣貼紙。');
+      }else{
+        dbError(error);
+        rewardError('無法確認兌換結果。為避免重複扣貼紙，請先關閉並重新整理確認紀錄。');
+      }
+    }finally{
+      rewardRequest = false;
+      controls.forEach(el=>el.disabled = false);
+      $('rewardSave').textContent = rewardRecord ? '儲存明細' : '確認兌換';
+    }
   });
 
   $('exportBtn').addEventListener('click', async ()=>{
@@ -1096,9 +1233,11 @@
         sb.from('redemptions').select('*').eq('family_code', FAMILY_CODE),
         sb.from('settings').select('*').eq('family_code', FAMILY_CODE)
       ]);
+      if(t.error || s.error || r.error || st.error) throw t.error || s.error || r.error || st.error;
       const backup = {
         exported_at: new Date().toISOString(),
-        tasks: t.data, stamps: s.data, redemptions: r.data, settings: st.data
+        tasks: t.data, stamps: s.data, redemptions: r.data, settings: st.data,
+        local_redemption_details: readRewardDetails()
       };
       const blob = new Blob([JSON.stringify(backup, null, 2)], {type:'application/json'});
       const url = URL.createObjectURL(blob);
